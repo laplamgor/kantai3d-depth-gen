@@ -15,10 +15,11 @@ playwright
 requests>=2.32
 
 # --- depth stage ---
-# Apple's Depth Pro is not published to PyPI, so install it from GitHub source.
-# (torch comes from the index you used above; this line also pulls timm,
-# numpy<2, pillow_heif and matplotlib.) See https://github.com/apple/ml-depth-pro.
-depth_pro @ git+https://github.com/apple/ml-depth-pro.git
+# Depth Pro 2 is not published to PyPI, so install it from GitHub source.
+# (torch comes from the index you used above.) See
+# https://github.com/apple-aiml-research/ml-depth-pro-2.
+depth_pro_2 @ git+https://github.com/apple-aiml-research/ml-depth-pro-2.git
+av>=14.1
 ultralytics
 opencv-python
 numpy

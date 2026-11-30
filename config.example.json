@@ -1,3 +1,5 @@
 {
-  "output_dir": "./output"
+  "output_dir": "./output",
+
+  "post_process_depth": false
 }

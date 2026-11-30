@@ -12,9 +12,10 @@ Flow (replaces the manual browser + powershell + node + python dance):
        (only for CGs that still lack a depth map, incl. ones downloaded in
        a previous, interrupted run)
 
-The model weights (~2 GB) are fetched automatically into ./checkpoints the
-first time depth generation is actually needed; if there is nothing to
-process, no model is loaded and nothing is downloaded.
+Depth Pro 2 weights are fetched into the torch hub cache on first use; the
+YOLO weights go into ./checkpoints. Nothing is downloaded until depth
+generation is actually needed; if there is nothing to process, no model is
+loaded.
 
 Paths that vary between machines live in config.json (see config.example.json):
     { "output_dir": "Z:\\\\midas" }
@@ -42,15 +43,10 @@ DEFAULT_OUTPUT_DIR = os.path.join(HERE, "output")
 # --- model weights ----------------------------------------------------------
 # Where to fetch each weight file if it is missing. Downloading happens only
 # when deep generation is actually about to run, so a CG download-only pass
-# never pulls ~2 GB of models.
+# never pulls model weights.
 WEIGHTS = {
-    # Apple Depth Pro (see ml-depth-pro/get_pretrained_models.sh)
-    "depth_pro.pt": "https://ml-site.cdn-apple.com/models/depth-pro/depth_pro.pt",
     # Anzhc's YOLO models (https://huggingface.co/Anzhc/Anzhcs_YOLOs),
     # renamed to match depth_stage.py.
-    "FaceSeg.pt":
-        "https://huggingface.co/Anzhc/Anzhcs_YOLOs/resolve/main/"
-        "Anzhc%20Face%20seg%20640%20v3%20y11n.pt",
     "BreastSeg.pt":
         "https://huggingface.co/Anzhc/Anzhcs_YOLOs/resolve/main/"
         "Anzhc%20Breasts%20Seg%20v1%201024m.pt",
@@ -90,7 +86,7 @@ def load_config(path=CONFIG_PATH):
     """
     if not os.path.exists(path):
         print(f"no config.json found; using output_dir={DEFAULT_OUTPUT_DIR}")
-        return {"output_dir": DEFAULT_OUTPUT_DIR}
+        return {"output_dir": DEFAULT_OUTPUT_DIR, "post_process_depth": False}
     try:
         with open(path, encoding="utf-8") as fh:
             cfg = json.load(fh)
@@ -99,6 +95,7 @@ def load_config(path=CONFIG_PATH):
               f"using output_dir={DEFAULT_OUTPUT_DIR}")
         return {"output_dir": DEFAULT_OUTPUT_DIR}
     cfg.setdefault("output_dir", DEFAULT_OUTPUT_DIR)
+    cfg.setdefault("post_process_depth", False)
     return cfg
 
 
@@ -201,7 +198,7 @@ def ensure_weights(checkpoint_dir=CHECKPOINT_DIR):
     """Download any missing model weights into checkpoint_dir.
 
     Returns the directory. Called only right before depth generation, so a
-    run that has nothing to process never pays for the ~2 GB download.
+    run that has nothing to process never pays for the breast-model download.
     """
     missing = [n for n in WEIGHTS if not os.path.exists(os.path.join(checkpoint_dir, n))]
     if not missing:
@@ -215,8 +212,13 @@ def ensure_weights(checkpoint_dir=CHECKPOINT_DIR):
     return checkpoint_dir
 
 
-def run_depth_stage(input_dir, output_dir, only_files=None, checkpoint_dir=None):
-    """Run the DepthPro + YOLO + OpenCV stage (see depth_stage.py)."""
+def run_depth_stage(input_dir, output_dir, only_files=None, checkpoint_dir=None,
+                    post_process=False):
+    """Run the Depth Pro 2 stage (see depth_stage.py).
+
+    ``post_process`` keeps the legacy editor depth styling.  It is off by
+    default: the stage emits the raw normalised inverse depth.
+    """
     import depth_stage
 
     depth_stage.run(
@@ -224,6 +226,7 @@ def run_depth_stage(input_dir, output_dir, only_files=None, checkpoint_dir=None)
         output_dir=output_dir,
         checkpoint_dir=checkpoint_dir,
         only_files=only_files,
+        post_process=post_process,
     )
 
 
@@ -259,8 +262,10 @@ def main():
         if local in have_input:
             pending.append(local)
 
+    post_process = bool(config.get("post_process_depth", False))
+
     # Bail out *before* touching the model weights (or importing torch), so a
-    # no-op run stays fast and never needs the ~2 GB checkpoint download.
+    # no-op run stays fast and never needs the breast-model download.
     if not pending:
         print("nothing new to process")
         return
@@ -268,7 +273,7 @@ def main():
     checkpoint_dir = ensure_weights()
     print(f"running depth generation for {len(pending)} CG(s)...")
     run_depth_stage(INPUT_DIR, output_dir, only_files=pending,
-                    checkpoint_dir=checkpoint_dir)
+                    checkpoint_dir=checkpoint_dir, post_process=post_process)
     print("done")
 
 

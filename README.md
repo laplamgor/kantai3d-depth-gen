@@ -24,15 +24,16 @@ capture.py ──► start2.json ──► assetpaths.py ──► pipeline.py
 * A GPU for the depth stage: **NVIDIA/CUDA** (Windows/Linux) or **Apple
   Silicon/MPS** (macOS). CPU works but is very slow. Developed on an RTX 4070 Ti.
 * **Google Chrome** (or another Chromium-based / Playwright-managed browser) for the capture step.
-* ~2 GB of free disk for the model weights (downloaded automatically on first
-  depth run — see [Model weights](#model-weights)).
+* ~4 GB of free disk for the model weights (Depth Pro 2 H+ is 3.5 GB in the
+  torch cache, plus ~95 MB of YOLO weights in `./checkpoints`; downloaded
+  automatically on first depth run — see [Model weights](#model-weights)).
 * A DMM account to play KanColle. A dummy account without any 2FA is recommended.
 
 ## Install
 
 Only torch needs a manual choice; everything else is one command. Apple's
-`depth_pro` is **not published to PyPI** — `requirements.txt` installs it from
-GitHub source, so there is no separate step for it (on Windows too).
+`depth_pro_2` is **not published to PyPI** — `requirements.txt` installs it
+from GitHub source, so there is no separate step for it (on Windows too).
 
 **1. Create a venv (Python 3.12):**
 
@@ -51,7 +52,7 @@ pip install torch==2.7.0 torchvision --index-url https://download.pytorch.org/wh
 pip install torch torchvision
 ```
 
-**3. Install the rest (this pulls `depth_pro` from GitHub):**
+**3. Install the rest (this pulls `depth_pro_2` from GitHub):**
 
 ```bash
 pip install -r requirements.txt
@@ -78,12 +79,23 @@ copy config.example.json config.json
 
 ```json
 {
-  "output_dir": "./your_output_folder"
+  "output_dir": "./your_output_folder",
+
+  "post_process_depth": false
 }
 ```
 
 If `config.json` is missing or unreadable, `output_dir` falls back to `./output`.
 `config.json` is git-ignored.
+
+The estimator is fixed to **Depth Pro 2 H+**, at the input's native resolution
+in bf16. The smaller presets were not good enough on this artwork to keep as
+options.
+
+`post_process_depth` keeps the legacy editor depth styling (body-relative
+offset from the source alpha mask, /4 depth compression). It is **off** by
+default: the depth stage emits the raw normalised inverse depth, and the
+styling is applied only when you ask for it.
 
 ## Usage
 
@@ -104,7 +116,7 @@ cleanly:
   over from a run that was interrupted before the depth stage).
 
 Model weights are fetched **only when there is actually something to render**,
-so a run with no new artwork never pulls the ~2 GB checkpoint.
+so a run with no new artwork never pulls model weights.
 
 ### Credentials
 
@@ -127,26 +139,29 @@ If neither is present, the browser stays open and you log in by hand.
 | `capture.py`     | Opens Chrome, autofills the DMM login, bypasses the region gate, and saves `start2.json` by passively watching for the `api_start2/getData` response. |
 | `assetpaths.py`  | Derives ship CG server paths and local file names (full + full_dmg) from `start2.json`. |
 | `pipeline.py`    | Entry point: reads `start2.json`, downloads only missing sprites, runs the depth stage, fetches weights on demand. |
-| `depth_stage.py` | The DepthPro + YOLO (face/breast) + OpenCV pipeline. Importable, no side effects. |
+| `depth_stage.py` | The DepthPro + YOLO (breast) + OpenCV pipeline. Importable, no side effects. |
 | `config.example.json`      | Template for machine-specific settings. |
 | `credentials.example.json` | Template for DMM credentials. |
 | `requirements.txt`         | Python dependencies (torch pinned separately). |
 
 ## Model weights
 
-Weights are downloaded automatically into `./checkpoints` the first time the
-depth stage runs. Sources and licences:
+Depth Pro 2 weights are downloaded into the torch hub cache on first use; the
+YOLO weights into `./checkpoints`. Sources and licences:
 
 | file | model | source | licence |
 |------|-------|--------|---------|
-| `depth_pro.pt` | **Depth Pro** (Apple) | [apple/ml-depth-pro](https://github.com/apple/ml-depth-pro) · [weights CDN](https://ml-site.cdn-apple.com/models/depth-pro/depth_pro.pt) | [Apple AMLR](https://github.com/apple/ml-depth-pro/blob/main/LICENSE) |
-| `FaceSeg.pt`   | **Anzhc Face seg 640 v3 y11n** | [Anzhc/Anzhcs_YOLOs](https://huggingface.co/Anzhc/Anzhcs_YOLOs) | see model card |
 | `BreastSeg.pt` | **Anzhc Breasts Seg v1 1024m** | [Anzhc/Anzhcs_YOLOs](https://huggingface.co/Anzhc/Anzhcs_YOLOs) | see model card |
 | `BreastSize.pt`| **Anzhcs Breast size det cls v8 640 y11m** | [Anzhc/Anzhcs_YOLOs](https://huggingface.co/Anzhc/Anzhcs_YOLOs) | see model card |
 
-Depth Pro supplies the depth estimation. The YOLO models steer two
-per-pixel refinements in the output: a face-relative offset for the red
-(depth) channel, and a breast mask/size for the blue channel.
+Depth Pro 2 supplies the depth estimation. The YOLO breast models steer one
+per-pixel refinement in the output: a blurred breast mask/size for the blue
+channel. They are skipped entirely when `post_process_depth` is false, which
+makes the depth stage much faster.
+
+Depth Pro 2 weights are downloaded from Apple's CDN into the torch hub cache on
+first use: S 97 MB, B 386 MB, L 1.3 GB, H+ 3.5 GB, plus a 94 MB field-of-view
+estimator.
 
 Cite the upstream work if you build on this:
 
@@ -189,12 +204,18 @@ breaks when their token handling changes.
 
 ### Depth
 
-The output is a BGR PNG per sprite:
+The output is a BGR PNG per sprite. With the default
+`"post_process_depth": false` it is the raw normalised inverse depth:
 
-* **R** — normalised inverse depth, offset by the mean depth inside the
-  detected face, plus a small vertical gradient.
+* **R** — `(1/depth - min) / (max - min) * 255`.
 * **G** — zero.
-* **B** — a blurred breast mask scaled by the detected size class (0 if none).
+* **B** — zero.
+
+With `post_process_depth` enabled the legacy editor styling is applied instead:
+the R channel is offset so the mean depth of the sprite (alpha > 0) sits at
+128, then compressed by `/4`, and the B channel gets the blurred breast mask.
+That styling reduces depth precision, so it is kept as the last step and is
+off by default.
 
 ## Notes
 
