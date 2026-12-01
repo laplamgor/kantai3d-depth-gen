@@ -1,9 +1,7 @@
 {
   "output_dir": "./output",
 
-  "post_process_depth": true,
-
-  "depth_encoding": "inverse",
+  "post_process_depth": false,
 
   "depth_scale": 40.0,
 

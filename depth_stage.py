@@ -34,38 +34,70 @@ def _sync(device):
         torch.mps.synchronize()
 
 
-def _get_average_intensity(image, mask):
-    mask_bool = mask > 0
-    if not np.any(mask_bool):
-        return 0.0
-    return float(np.mean(image[mask_bool]))
+def _foreground_edge_filter(value, alpha, kernel_size=3, median_size=3,
+                            bleed=3, inner=2, falloff=0.0):
+    """Denoise, then take the second-highest depth in a 3x3 window.
 
-
-def _opaque_neighbor_mean_filter(value, alpha, kernel_size=5):
-    """Smooth the silhouette band and blank the empty background.
-
-    Target pixels are those with at least one ``alpha < 255`` pixel in their
-    ``kernel_size`` (5x5) window, i.e. the fringe and both sides of it.  Each
-    target takes the mean depth of *all* ``alpha == 255`` pixels in the same
-    window; if there is none, the current depth is kept.  Pixels whose whole
-    window is ``alpha == 0`` are set to zero, in both depth bytes.
+    A 3x3 median over opaque pixels (skipped where the window is sparse, so
+    1 px strands survive) removes isolated noise.  For every band pixel the
+    second-highest ``alpha > 0`` value in a 3x3 window is copied over (the
+    single value when only one candidate exists).  No connected-component or
+    continuous-slope logic.  ``falloff`` fades only over the last two rings of
+    the outside band; transparent pixels beyond the band are zeroed.
     """
     v = value.astype(np.float32, copy=False)
-    w = (alpha == 255).astype(np.float32)
-    kw = (kernel_size, kernel_size)
-    num = cv2.boxFilter(v * w, -1, kw, normalize=False,
-                        borderType=cv2.BORDER_CONSTANT)
-    cnt = cv2.boxFilter(w, -1, kw, normalize=False,
-                        borderType=cv2.BORDER_CONSTANT)
-    band = cv2.dilate((alpha < 255).astype(np.uint8),
-                      np.ones(kw, np.uint8)) > 0
-    out = v.copy()
-    target = band & (cnt > 0)
-    out[target] = num[target] / cnt[target]
+    opaque = alpha == 255
+    sprite = alpha > 0
+    h, w = alpha.shape
+    solid = v.copy()
 
-    empty = cv2.dilate((alpha > 0).astype(np.uint8),
-                       np.ones(kw, np.uint8)) == 0
-    out[empty] = 0.0
+    ys, xs = np.nonzero(opaque)
+    if len(ys) and median_size >= 3:
+        k = median_size // 2
+        offs = [(dy, dx) for dy in range(-k, k + 1) for dx in range(-k, k + 1)]
+        vals = np.empty((len(offs), len(ys)), dtype=np.float32)
+        cnt = np.zeros(len(ys), dtype=np.int16)
+        for i, (dy, dx) in enumerate(offs):
+            yy = np.clip(ys + dy, 0, h - 1)
+            xx = np.clip(xs + dx, 0, w - 1)
+            m = alpha[yy, xx] == 255
+            vals[i] = np.where(m, v[yy, xx], np.nan)
+            cnt += m
+        med = np.nanmedian(vals, axis=0)
+        dense = cnt >= (len(offs) + 1) // 2
+        solid[ys[dense], xs[dense]] = med[dense]
+
+    d_out = cv2.distanceTransform((~sprite).astype(np.uint8), cv2.DIST_L2, 5)
+    d_bg = cv2.distanceTransform(sprite.astype(np.uint8), cv2.DIST_L2, 5)
+    target = ((~sprite) & (d_out <= bleed)) | (sprite & (d_bg <= inner))
+
+    out = v.copy()
+    if not np.any(sprite):
+        out[alpha == 0] = 0.0
+        return out
+
+    masked = np.where(sprite, solid, np.float32(-1e9))
+    k = kernel_size // 2
+    pad = cv2.copyMakeBorder(masked, k, k, k, k, cv2.BORDER_CONSTANT,
+                             value=-1e9)
+    stack = np.empty((kernel_size * kernel_size, h, w), dtype=np.float32)
+    i = 0
+    for dy in range(kernel_size):
+        for dx in range(kernel_size):
+            stack[i] = pad[dy:dy + h, dx:dx + w]
+            i += 1
+    mx = stack.max(axis=0)
+    cnt = (stack > -1e8).sum(axis=0)
+    second = np.partition(stack, -2, axis=0)[-2]
+    fg = np.where(cnt >= 2, second, np.where(cnt == 1, mx, np.float32(-1e9)))
+    has = fg > -1e8
+
+    t = np.clip((d_out - (float(bleed) - 2.0)) / 2.0, 0.0, 1.0)
+    fall = t * float(falloff)
+
+    ty, tx = np.nonzero(target & has)
+    out[ty, tx] = fg[ty, tx] - fall[ty, tx]
+    out[~sprite & (d_out > bleed)] = 0.0
     return out
 
 
@@ -117,8 +149,34 @@ def _detect_breast_size(model, img):
     return max(detections, key=lambda x: x["confidence"])["class"]
 
 
+def _load_rgb_on_white(path, bg=255):
+    """RGB for DP2 with alpha composited over a solid background.
+
+    ``depth_pro_2.load_rgb`` drops alpha via ``convert("RGB")``, which exposes
+    the palette's raw colour under transparent pixels (often a chroma green).
+    Rasterising over white gives a neutral backdrop instead.  The original
+    alpha still drives every mask in this stage.
+    """
+    from PIL import ExifTags, Image, ImageOps
+    from depth_pro_2.utils import fpx_from_f35
+
+    img = Image.open(path)
+    exif = img.getexif().get_ifd(ExifTags.IFD.Exif)
+    f_35mm = exif.get(ExifTags.Base.FocalLengthIn35mmFilm)
+    ImageOps.exif_transpose(img, in_place=True)
+
+    rgba = np.array(img.convert("RGBA"))
+    alpha = rgba[..., 3:4].astype(np.float32) / 255.0
+    rgb = (rgba[..., :3] * alpha + float(bg) * (1.0 - alpha)).astype(np.uint8)
+
+    f_px = None
+    if f_35mm is not None and float(f_35mm) > 0:
+        f_px = fpx_from_f35(rgba.shape[1], rgba.shape[0], float(f_35mm))
+    return rgb, f_px
+
+
 def run(input_dir, output_dir, checkpoint_dir=None, only_files=None,
-        post_process=False, depth_encoding="inverse", save_metric_depth=False,
+        post_process=False, save_metric_depth=False,
         depth_scale=40.0, depth_compression=1.0, fov_k=1.8,
         height_min=0.5, height_max=2.5):
     """Generate depth maps for every *.png in input_dir into output_dir.
@@ -127,13 +185,7 @@ def run(input_dir, output_dir, checkpoint_dir=None, only_files=None,
     ``only_files``: optional iterable of file names to process (relative to
     input_dir). When given, the folder listing is skipped -- pipeline.py
     passes the exact new files it just downloaded.
-    ``post_process``: apply the silhouette fill and, for the inverse encoding,
-    the legacy body-relative offset and compression.
-    ``depth_encoding``: ``"inverse"`` (default) stores normalised ``1/z`` in
-    the red channel; ``"linear"`` stores a centred, reversed linear depth in
-    the red channel (64..192); ``"linear16"`` stores the same depth as a
-    16-bit value split across R (high byte) and G (low byte), so a browser
-    viewer can read the sub-levels without 16-bit PNG support.
+    ``post_process``: apply the silhouette fill and breast mask.
     ``depth_scale``: levels per metre at 8-bit scale (default 40).
     ``depth_compression``: extra divisor on that slope (default 1).
     ``fov_k``: canonical field of view as ``f_px / width`` (default 1.8).
@@ -227,7 +279,7 @@ def run(input_dir, output_dir, checkpoint_dir=None, only_files=None,
             t_breast = time.perf_counter() - t0
 
             t0 = time.perf_counter()
-            image, f_px = depth_pro_2.load_rgb(input_path)
+            image, f_px = _load_rgb_on_white(input_path)
             prediction = model.infer(transform(image), f_px=f_px)
             depth = prediction["depth"].float().cpu().numpy()
             if fov_k > 0:
@@ -263,48 +315,32 @@ def run(input_dir, output_dir, checkpoint_dir=None, only_files=None,
                             print(f"  ! {image_file}: implied height {h_est:.2f} m "
                                   f"-> {h_cap:.2f} m")
 
-            linear_mode = depth_encoding in ("linear", "linear16")
             height, width = depth.shape
-            if linear_mode:
-                # Centre first, then apply the fixed levels-per-metre slope.
-                # Only the span around the centre gates the range check; the
-                # absolute offset is irrelevant once centred.  A trimmed range
-                # keeps one far pixel (sky, void) from setting the scale.
-                valid = alpha > 0
-                vals = depth[valid] if np.any(valid) else depth.ravel()
-                lo, hi = (float(x) for x in np.percentile(vals, [0.5, 99.5]))
-                clipped = np.clip(depth, lo, hi)
-                core = clipped[valid] if np.any(valid) else clipped.ravel()
-                center = float(core.mean())
-                dev = clipped - center
-                max_dev = float(np.max(np.abs(dev[valid]))) if np.any(valid) else 0.0
-                target_slope = depth_scale / max(depth_compression, 1e-6)
-                slope = target_slope
-                if max_dev * slope > 64.0 and max_dev > 0.0:
-                    slope = 64.0 / max_dev
-                    print(f"  ! {image_file}: centred span +/-{max_dev:.2f} m x "
-                          f"{target_slope:g} exceeds 64; compressed to 64..192")
-                if depth_encoding == "linear16":
-                    # 16-bit units: 32768 is the 8-bit 128 level, same window.
-                    value = np.clip(32768.0 - dev * slope * 256.0, 16384.0, 49152.0)
-                else:
-                    value = np.clip(128.0 - dev * slope, 64.0, 192.0)
-            else:
-                inv = 1 / depth
-                lo, hi = np.min(inv), np.max(inv)
-                if hi > lo:
-                    depth_norm = ((inv - lo) / (hi - lo) * 255).astype(np.uint8)
-                else:
-                    depth_norm = np.zeros_like(depth, dtype=np.uint8)
+            # Centre first, then apply the fixed levels-per-metre slope.  Only
+            # the span around the centre gates the range check; the absolute
+            # offset is irrelevant once centred.  A trimmed range keeps one far
+            # pixel (sky, void) from setting the scale.
+            valid = alpha > 0
+            vals = depth[valid] if np.any(valid) else depth.ravel()
+            lo, hi = (float(x) for x in np.percentile(vals, [0.5, 99.5]))
+            clipped = np.clip(depth, lo, hi)
+            core = clipped[valid] if np.any(valid) else clipped.ravel()
+            center = float(core.mean())
+            dev = clipped - center
+            max_dev = float(np.max(np.abs(dev[valid]))) if np.any(valid) else 0.0
+            target_slope = depth_scale / max(depth_compression, 1e-6)
+            slope = target_slope
+            if max_dev * slope > 64.0 and max_dev > 0.0:
+                slope = 64.0 / max_dev
+                print(f"  ! {image_file}: centred span +/-{max_dev:.2f} m x "
+                      f"{target_slope:g} exceeds 64; compressed to 64..192")
+            # 16-bit units: 32768 is the 8-bit 128 level, same 64..192 window.
+            value = np.clip(32768.0 - dev * slope * 256.0, 16384.0, 49152.0)
 
-            if post_process and linear_mode:
-                # pixels with any alpha < 1.0 in their 5x5 window take the
-                # mean depth of all opaque pixels in that window.
-                value = _opaque_neighbor_mean_filter(value, alpha)
-            elif post_process:
-                depth_norm = np.clip(
-                    np.rint(_opaque_neighbor_mean_filter(depth_norm, alpha)),
-                    0, 255).astype(np.uint8)
+            if post_process:
+                # denoise, copy the foreground over the fade band, soften the
+                # outer fringe, zero the transparent background.
+                value = _foreground_edge_filter(value, alpha, falloff=16.0 * 256.0)
 
             if post_process and breast_size != -1:
                 b_channel = (breast_mask / 255.0) * (10 + breast_size * 25)
@@ -313,24 +349,9 @@ def run(input_dir, output_dir, checkpoint_dir=None, only_files=None,
             else:
                 b_channel = np.zeros((height, width), dtype=np.uint8)
 
-            if linear_mode:
-                if depth_encoding == "linear16":
-                    v16 = np.rint(value).astype(np.uint16)
-                    r_channel = (v16 >> 8).astype(np.uint8)
-                    g_channel = (v16 & 0xFF).astype(np.uint8)
-                else:
-                    r_channel = np.rint(value).astype(np.uint8)
-                    g_channel = np.zeros((height, width), dtype=np.uint8)
-            else:
-                g_channel = np.zeros((height, width), dtype=np.uint8)
-                if post_process:
-                    body_mask = alpha > 0
-                    body_avg = (_get_average_intensity(depth_norm, body_mask)
-                                if np.any(body_mask) else 128.0)
-                    r_channel = 128 + ((depth_norm - body_avg) / depth_compression)
-                    r_channel = np.clip(r_channel, 0, 255).astype(np.uint8)
-                else:
-                    r_channel = depth_norm
+            v16 = np.rint(value).astype(np.uint16)
+            r_channel = (v16 >> 8).astype(np.uint8)
+            g_channel = (v16 & 0xFF).astype(np.uint8)
 
             output_image = np.stack([b_channel, g_channel, r_channel], axis=-1)
             t_post = time.perf_counter() - t0

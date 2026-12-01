@@ -97,13 +97,9 @@ offset from the source alpha mask, /4 depth compression). It is **off** by
 default: the depth stage emits the raw normalised inverse depth, and the
 styling is applied only when you ask for it.
 
-`depth_encoding` selects what the depth channels store. `inverse` (default) is
-normalised `1/z` in the red channel. `linear` stores a centred, reversed linear
-depth (bright = near, dark = far) in the red channel, mapped to 64..192 and
-compressed harder only when the centred span would exceed it. `linear16` stores
-the same linear depth as a 16-bit value split across **R (high byte) and G (low
-byte)**; R alone is still the 8-bit map, and `R*256 + G` recovers the full
-value. That is the web-safe form: browsers decode 16-bit PNGs to 8 bits, but
+Depth is always stored as a 16-bit value split across **R (high byte) and G
+(low byte)**: R alone is the 8-bit map, and `R*256 + G` recovers the full
+value. That is the web-safe form — browsers decode 16-bit PNGs to 8 bits, but
 two 8-bit bytes survive. `depth_scale` is the target levels per metre at 8-bit
 scale (default 40).
 
@@ -229,6 +225,10 @@ breaks when their token handling changes.
   disambiguation so a re-rendered CG does not overwrite its predecessor.
 
 ### Depth
+
+Before inference, the source RGBA is alpha-composited over **white**; DP2
+receives RGB only (alpha is not an input). The source alpha is still used for
+every mask in the stage.
 
 The output is a BGR PNG per sprite. With the default
 `"post_process_depth": false` it is the raw normalised inverse depth:
