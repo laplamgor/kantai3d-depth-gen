@@ -97,6 +97,32 @@ offset from the source alpha mask, /4 depth compression). It is **off** by
 default: the depth stage emits the raw normalised inverse depth, and the
 styling is applied only when you ask for it.
 
+`depth_encoding` selects what the depth channels store. `inverse` (default) is
+normalised `1/z` in the red channel. `linear` stores a centred, reversed linear
+depth (bright = near, dark = far) in the red channel, mapped to 64..192 and
+compressed harder only when the centred span would exceed it. `linear16` stores
+the same linear depth as a 16-bit value split across **R (high byte) and G (low
+byte)**; R alone is still the 8-bit map, and `R*256 + G` recovers the full
+value. That is the web-safe form: browsers decode 16-bit PNGs to 8 bits, but
+two 8-bit bytes survive. `depth_scale` is the target levels per metre at 8-bit
+scale (default 40).
+
+`depth_compression` divides that slope (default 1 = no extra compression; `/5`
+flattens it fivefold). The same slope applies to every image, so one metre of
+depth is one fixed number of colour levels throughout the catalogue.
+
+`fov_k` is the canonical field of view, `f_px / width` (default 1.8). DP2's own
+focal estimate is rescaled to this, so every sprite is treated as if shot with
+the same virtual camera. `0` keeps DP2's estimate and its per-image scale noise.
+
+`height_min` / `height_max` bound the implied physical height of a full
+character (default 0.5..2.5 m). The implied height is `median_z * pixel_height
+/ f_ref`; outside the band the whole depth map is rescaled to the nearest bound.
+
+`save_metric_depth` also writes `<stem>_depth_cm.png` (uint16, centimetres)
+and `<stem>_depth_m.npy` (float32, metres) beside each output. Use this when
+you need exact distances; the 8-bit colour PNG cannot carry them.
+
 ## Usage
 
 ```powershell

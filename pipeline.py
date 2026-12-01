@@ -86,7 +86,10 @@ def load_config(path=CONFIG_PATH):
     """
     if not os.path.exists(path):
         print(f"no config.json found; using output_dir={DEFAULT_OUTPUT_DIR}")
-        return {"output_dir": DEFAULT_OUTPUT_DIR, "post_process_depth": False}
+        return {"output_dir": DEFAULT_OUTPUT_DIR, "post_process_depth": False,
+                "depth_encoding": "inverse", "save_metric_depth": False,
+                "depth_scale": 40.0, "depth_compression": 1.0, "fov_k": 1.8,
+                "height_min": 0.5, "height_max": 2.5}
     try:
         with open(path, encoding="utf-8") as fh:
             cfg = json.load(fh)
@@ -96,6 +99,13 @@ def load_config(path=CONFIG_PATH):
         return {"output_dir": DEFAULT_OUTPUT_DIR}
     cfg.setdefault("output_dir", DEFAULT_OUTPUT_DIR)
     cfg.setdefault("post_process_depth", False)
+    cfg.setdefault("depth_encoding", "inverse")
+    cfg.setdefault("save_metric_depth", False)
+    cfg.setdefault("depth_scale", 40.0)
+    cfg.setdefault("depth_compression", 1.0)
+    cfg.setdefault("fov_k", 1.8)
+    cfg.setdefault("height_min", 0.5)
+    cfg.setdefault("height_max", 2.5)
     return cfg
 
 
@@ -213,11 +223,19 @@ def ensure_weights(checkpoint_dir=CHECKPOINT_DIR):
 
 
 def run_depth_stage(input_dir, output_dir, only_files=None, checkpoint_dir=None,
-                    post_process=False):
+                    post_process=False, depth_encoding="inverse",
+                    save_metric_depth=False, depth_scale=40.0,
+                    depth_compression=1.0, fov_k=1.8,
+                    height_min=0.5, height_max=2.5):
     """Run the Depth Pro 2 stage (see depth_stage.py).
 
     ``post_process`` keeps the legacy editor depth styling.  It is off by
-    default: the stage emits the raw normalised inverse depth.
+    default: the stage emits the raw normalised depth.
+    ``depth_encoding`` is ``"inverse"`` (default, normalised ``1/z``),
+    ``"linear"`` (centred linear depth in R, 64..192) or ``"linear16"``
+    (the same linear depth split across R high byte / G low byte).
+    ``save_metric_depth`` also writes a uint16 centimetre PNG and a float32
+    metres ``.npy`` beside each output.
     """
     import depth_stage
 
@@ -227,6 +245,13 @@ def run_depth_stage(input_dir, output_dir, only_files=None, checkpoint_dir=None,
         checkpoint_dir=checkpoint_dir,
         only_files=only_files,
         post_process=post_process,
+        depth_encoding=depth_encoding,
+        save_metric_depth=save_metric_depth,
+        depth_scale=depth_scale,
+        depth_compression=depth_compression,
+        fov_k=fov_k,
+        height_min=height_min,
+        height_max=height_max,
     )
 
 
@@ -263,6 +288,13 @@ def main():
             pending.append(local)
 
     post_process = bool(config.get("post_process_depth", False))
+    depth_encoding = str(config.get("depth_encoding", "inverse"))
+    save_metric_depth = bool(config.get("save_metric_depth", False))
+    depth_scale = float(config.get("depth_scale", 40.0))
+    depth_compression = float(config.get("depth_compression", 1.0))
+    fov_k = float(config.get("fov_k", 1.8))
+    height_min = float(config.get("height_min", 0.5))
+    height_max = float(config.get("height_max", 2.5))
 
     # Bail out *before* touching the model weights (or importing torch), so a
     # no-op run stays fast and never needs the breast-model download.
@@ -273,7 +305,14 @@ def main():
     checkpoint_dir = ensure_weights()
     print(f"running depth generation for {len(pending)} CG(s)...")
     run_depth_stage(INPUT_DIR, output_dir, only_files=pending,
-                    checkpoint_dir=checkpoint_dir, post_process=post_process)
+                    checkpoint_dir=checkpoint_dir, post_process=post_process,
+                    depth_encoding=depth_encoding,
+                    save_metric_depth=save_metric_depth,
+                    depth_scale=depth_scale,
+                    depth_compression=depth_compression,
+                    fov_k=fov_k,
+                    height_min=height_min,
+                    height_max=height_max)
     print("done")
 
 
