@@ -8,6 +8,7 @@ Weight paths default to ./checkpoints; pass ``checkpoint_dir`` to override.
 
 import os
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import cv2
 import numpy as np
@@ -49,9 +50,30 @@ def _foreground_edge_filter(value, alpha, kernel_size=3, median_size=3,
     opaque = alpha == 255
     sprite = alpha > 0
     h, w = alpha.shape
-    solid = v.copy()
+    out = v.copy()
+    if not np.any(sprite):
+        out[alpha == 0] = 0.0
+        return out
 
-    ys, xs = np.nonzero(opaque)
+    # Distance maps only need the sprite plus the band, not the whole canvas.
+    ys_s, xs_s = np.nonzero(sprite)
+    margin = max(bleed, inner) + kernel_size + 2
+    y0 = max(0, int(ys_s.min()) - margin)
+    y1 = min(h, int(ys_s.max()) + margin + 1)
+    x0 = max(0, int(xs_s.min()) - margin)
+    x1 = min(w, int(xs_s.max()) + margin + 1)
+    spr = sprite[y0:y1, x0:x1]
+    d_out = np.full((h, w), float(bleed) + 1.0, dtype=np.float32)
+    d_bg = np.zeros((h, w), dtype=np.float32)
+    d_out[y0:y1, x0:x1] = cv2.distanceTransform(
+        (~spr).astype(np.uint8), cv2.DIST_L2, 5)
+    d_bg[y0:y1, x0:x1] = cv2.distanceTransform(
+        spr.astype(np.uint8), cv2.DIST_L2, 5)
+
+    # The median is only ever read near the edge, so skip the deep interior.
+    near = opaque & (d_bg <= inner + kernel_size + 1)
+    solid = v.copy()
+    ys, xs = np.nonzero(near)
     if len(ys) and median_size >= 3:
         k = median_size // 2
         offs = [(dy, dx) for dy in range(-k, k + 1) for dx in range(-k, k + 1)]
@@ -67,36 +89,31 @@ def _foreground_edge_filter(value, alpha, kernel_size=3, median_size=3,
         dense = cnt >= (len(offs) + 1) // 2
         solid[ys[dense], xs[dense]] = med[dense]
 
-    d_out = cv2.distanceTransform((~sprite).astype(np.uint8), cv2.DIST_L2, 5)
-    d_bg = cv2.distanceTransform(sprite.astype(np.uint8), cv2.DIST_L2, 5)
     target = ((~sprite) & (d_out <= bleed)) | (sprite & (d_bg <= inner))
-
-    out = v.copy()
-    if not np.any(sprite):
-        out[alpha == 0] = 0.0
+    ty, tx = np.nonzero(target)
+    if len(ty) == 0:
+        out[~sprite & (d_out > bleed)] = 0.0
         return out
 
     masked = np.where(sprite, solid, np.float32(-1e9))
     k = kernel_size // 2
-    pad = cv2.copyMakeBorder(masked, k, k, k, k, cv2.BORDER_CONSTANT,
-                             value=-1e9)
-    stack = np.empty((kernel_size * kernel_size, h, w), dtype=np.float32)
-    i = 0
-    for dy in range(kernel_size):
-        for dx in range(kernel_size):
-            stack[i] = pad[dy:dy + h, dx:dx + w]
-            i += 1
-    mx = stack.max(axis=0)
-    cnt = (stack > -1e8).sum(axis=0)
-    second = np.partition(stack, -2, axis=0)[-2]
+    offs = [(dy, dx) for dy in range(-k, k + 1) for dx in range(-k, k + 1)]
+    vals = np.empty((len(offs), len(ty)), dtype=np.float32)
+    for i, (dy, dx) in enumerate(offs):
+        yy = ty + dy
+        xx = tx + dx
+        ok = (yy >= 0) & (yy < h) & (xx >= 0) & (xx < w)
+        vals[i] = np.where(
+            ok, masked[np.clip(yy, 0, h - 1), np.clip(xx, 0, w - 1)],
+            np.float32(-1e9))
+    mx = vals.max(axis=0)
+    cnt = (vals > -1e8).sum(axis=0)
+    second = np.partition(vals, -2, axis=0)[-2]
     fg = np.where(cnt >= 2, second, np.where(cnt == 1, mx, np.float32(-1e9)))
     has = fg > -1e8
 
-    t = np.clip((d_out - (float(bleed) - 2.0)) / 2.0, 0.0, 1.0)
-    fall = t * float(falloff)
-
-    ty, tx = np.nonzero(target & has)
-    out[ty, tx] = fg[ty, tx] - fall[ty, tx]
+    t = np.clip((d_out[ty, tx] - (float(bleed) - 2.0)) / 2.0, 0.0, 1.0)
+    out[ty[has], tx[has]] = fg[has] - t[has] * float(falloff)
     out[~sprite & (d_out > bleed)] = 0.0
     return out
 
@@ -155,7 +172,8 @@ def _load_rgb_on_white(path, bg=255):
     ``depth_pro_2.load_rgb`` drops alpha via ``convert("RGB")``, which exposes
     the palette's raw colour under transparent pixels (often a chroma green).
     Rasterising over white gives a neutral backdrop instead.  The original
-    alpha still drives every mask in this stage.
+    alpha still drives every mask in this stage, and the uncomposited BGR is
+    returned for the breast models so their input does not change.
     """
     from PIL import ExifTags, Image, ImageOps
     from depth_pro_2.utils import fpx_from_f35
@@ -166,13 +184,15 @@ def _load_rgb_on_white(path, bg=255):
     ImageOps.exif_transpose(img, in_place=True)
 
     rgba = np.array(img.convert("RGBA"))
-    alpha = rgba[..., 3:4].astype(np.float32) / 255.0
-    rgb = (rgba[..., :3] * alpha + float(bg) * (1.0 - alpha)).astype(np.uint8)
+    alpha = rgba[..., 3]
+    a = alpha[..., None].astype(np.float32) / 255.0
+    rgb = (rgba[..., :3] * a + float(bg) * (1.0 - a)).astype(np.uint8)
+    raw_bgr = np.ascontiguousarray(rgba[..., :3][:, :, ::-1])
 
     f_px = None
     if f_35mm is not None and float(f_35mm) > 0:
         f_px = fpx_from_f35(rgba.shape[1], rgba.shape[0], float(f_35mm))
-    return rgb, f_px
+    return rgb, alpha, f_px, raw_bgr
 
 
 def run(input_dir, output_dir, checkpoint_dir=None, only_files=None,
@@ -238,68 +258,83 @@ def run(input_dir, output_dir, checkpoint_dir=None, only_files=None,
     else:
         files = [f for f in os.listdir(input_dir) if f.lower().endswith(".png")]
 
-    for image_file in files:
-        input_path = os.path.join(input_dir, image_file)
-        output_path = os.path.join(output_dir, image_file)
+    todo = []
+    for f in files:
+        if os.path.exists(os.path.join(output_dir, f)):
+            print(f"Skipping {f}: output exists")
+        else:
+            todo.append(f)
 
-        if os.path.exists(output_path):
-            print(f"Skipping {image_file}: output exists")
-            continue
-
+    def infer_one(image_file, idx):
+        if device.type == "cuda" and device.index is not None:
+            torch.cuda.set_device(device)
         try:
-            total_t0 = time.perf_counter()
-
             t0 = time.perf_counter()
-            original = cv2.imread(input_path, cv2.IMREAD_UNCHANGED)
+            rgb, alpha, f_px, raw_bgr = _load_rgb_on_white(
+                os.path.join(input_dir, image_file))
             t_read = time.perf_counter() - t0
-            if original is None:
-                raise ValueError("could not read image")
-            # Decode once and derive the 3-channel BGR that IMREAD_COLOR would
-            # have returned, instead of reading the same PNG a second time.
-            if original.ndim == 3 and original.shape[2] == 4:
-                img = original[:, :, :3]
-            elif original.ndim == 3:
-                img = original
-            else:
-                img = cv2.cvtColor(original, cv2.COLOR_GRAY2BGR)
 
-            _sync(device)
             t0 = time.perf_counter()
+            breast_size = -1
+            breast_mask = None
             if post_process:
-                breast_size = _detect_breast_size(breast_size_model, img)
-                breast_mask = None
+                breast_size = _detect_breast_size(breast_size_model, raw_bgr)
                 if breast_size != -1:
                     breast_mask = _fast_box_blur_integral(
-                        _perform_segmentation(breast_seg_model, img), 41
-                    )
-            else:
-                breast_size = -1
-                breast_mask = None
+                        _perform_segmentation(breast_seg_model, raw_bgr), 41)
             _sync(device)
             t_breast = time.perf_counter() - t0
 
             t0 = time.perf_counter()
-            image, f_px = _load_rgb_on_white(input_path)
-            prediction = model.infer(transform(image), f_px=f_px)
+            prediction = model.infer(transform(rgb), f_px=f_px)
             depth = prediction["depth"].float().cpu().numpy()
             if fov_k > 0:
                 f_est = prediction.get("focallength_px")
-                if f_est:
-                    f_ref = fov_k * float(image.shape[1])
+                if f_est and np.isfinite(float(f_est)):
+                    f_ref = fov_k * float(rgb.shape[1])
                     depth = depth * (f_ref / float(f_est))
+            # DP2 can return inf/NaN for sky or degenerate regions.  Replace
+            # them with the median of the finite visible pixels so the
+            # percentile/centre/encode chain stays finite.
+            bad = ~np.isfinite(depth)
+            if bad.any():
+                good = np.isfinite(depth) & (alpha > 0)
+                if not good.any():
+                    good = np.isfinite(depth)
+                fill = float(np.median(depth[good])) if good.any() else 1.0
+                depth = depth.copy()
+                depth[bad] = fill
+                print(f"  ! {image_file}: {int(bad.sum())} non-finite depth "
+                      f"pixel(s) filled with {fill:.2f} m")
             _sync(device)
             t_depth = time.perf_counter() - t0
 
+            if device.type == "cuda" and idx and idx % 100 == 0:
+                torch.cuda.empty_cache()
+            return {"file": image_file, "depth": depth, "alpha": alpha,
+                    "breast_size": breast_size, "breast_mask": breast_mask,
+                    "t_read": t_read, "t_depth": t_depth,
+                    "t_breast": t_breast, "error": None}
+        except Exception as exc:  # noqa: BLE001
+            return {"file": image_file,
+                    "error": f"{type(exc).__name__}: {exc}"}
+
+    def post_one(res):
+        image_file = res["file"]
+        if res.get("error"):
+            print(f"Error processing {image_file}: {res['error']}")
+            return
+        output_path = os.path.join(output_dir, image_file)
+        try:
             t0 = time.perf_counter()
-            if original.shape[2] == 4:
-                alpha = original[:, :, 3]
-            else:
-                alpha = np.full(depth.shape, 255, dtype=np.uint8)
+            depth = res["depth"]
+            alpha = res["alpha"]
+            breast_size = res["breast_size"]
+            breast_mask = res["breast_mask"]
 
             # A full character should be 0.5..2.5 m tall.  The implied height
             # comes from the canonical focal length and the sprite's pixel
-            # height; anything outside is rescaled to the nearest bound rather
-            # than trusted.
+            # height; anything outside is rescaled to the nearest bound.
             if height_max > height_min:
                 vis = alpha > 0
                 if np.any(vis):
@@ -312,14 +347,10 @@ def run(input_dir, output_dir, checkpoint_dir=None, only_files=None,
                         h_cap = min(max(h_est, height_min), height_max)
                         if h_cap != h_est:
                             depth = depth * (h_cap / h_est)
-                            print(f"  ! {image_file}: implied height {h_est:.2f} m "
-                                  f"-> {h_cap:.2f} m")
+                            print(f"  ! {image_file}: implied height "
+                                  f"{h_est:.2f} m -> {h_cap:.2f} m")
 
             height, width = depth.shape
-            # Centre first, then apply the fixed levels-per-metre slope.  Only
-            # the span around the centre gates the range check; the absolute
-            # offset is irrelevant once centred.  A trimmed range keeps one far
-            # pixel (sky, void) from setting the scale.
             valid = alpha > 0
             vals = depth[valid] if np.any(valid) else depth.ravel()
             lo, hi = (float(x) for x in np.percentile(vals, [0.5, 99.5]))
@@ -338,9 +369,8 @@ def run(input_dir, output_dir, checkpoint_dir=None, only_files=None,
             value = np.clip(32768.0 - dev * slope * 256.0, 16384.0, 49152.0)
 
             if post_process:
-                # denoise, copy the foreground over the fade band, soften the
-                # outer fringe, zero the transparent background.
-                value = _foreground_edge_filter(value, alpha, falloff=16.0 * 256.0)
+                value = _foreground_edge_filter(value, alpha,
+                                                falloff=16.0 * 256.0)
 
             if post_process and breast_size != -1:
                 b_channel = (breast_mask / 255.0) * (10 + breast_size * 25)
@@ -352,7 +382,6 @@ def run(input_dir, output_dir, checkpoint_dir=None, only_files=None,
             v16 = np.rint(value).astype(np.uint16)
             r_channel = (v16 >> 8).astype(np.uint8)
             g_channel = (v16 & 0xFF).astype(np.uint8)
-
             output_image = np.stack([b_channel, g_channel, r_channel], axis=-1)
             t_post = time.perf_counter() - t0
 
@@ -365,13 +394,25 @@ def run(input_dir, output_dir, checkpoint_dir=None, only_files=None,
                 np.save(out_root + "_depth_m.npy", depth.astype(np.float32))
             t_write = time.perf_counter() - t0
 
-            total = time.perf_counter() - total_t0
-            print(f"Saved {output_path} (depth={t_depth * 1000:.0f}ms, "
-                  f"breast={t_breast * 1000:.0f}ms, "
-                  f"read={t_read * 1000:.0f}ms, post={t_post * 1000:.0f}ms, "
+            total = (res["t_read"] + res["t_depth"] + res["t_breast"]
+                     + t_post + t_write)
+            print(f"Saved {output_path} (depth={res['t_depth'] * 1000:.0f}ms, "
+                  f"breast={res['t_breast'] * 1000:.0f}ms, "
+                  f"read={res['t_read'] * 1000:.0f}ms, "
+                  f"post={t_post * 1000:.0f}ms, "
                   f"write={t_write * 1000:.0f}ms, total={total * 1000:.0f}ms)")
         except Exception as exc:  # noqa: BLE001
             print(f"Error processing {image_file}: {exc}")
-            continue
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        fut = None
+        for i, name in enumerate(todo):
+            if fut is None:
+                fut = pool.submit(infer_one, name, i)
+            res = fut.result()
+            nxt = i + 1
+            fut = (pool.submit(infer_one, todo[nxt], nxt)
+                   if nxt < len(todo) else None)
+            post_one(res)
 
     print("Depth stage complete!")

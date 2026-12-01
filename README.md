@@ -230,18 +230,12 @@ Before inference, the source RGBA is alpha-composited over **white**; DP2
 receives RGB only (alpha is not an input). The source alpha is still used for
 every mask in the stage.
 
-The output is a BGR PNG per sprite. With the default
-`"post_process_depth": false` it is the raw normalised inverse depth:
-
-* **R** — `(1/depth - min) / (max - min) * 255`.
-* **G** — zero.
-* **B** — zero.
-
-With `post_process_depth` enabled the legacy editor styling is applied instead:
-the R channel is offset so the mean depth of the sprite (alpha > 0) sits at
-128, then compressed by `/4`, and the B channel gets the blurred breast mask.
-That styling reduces depth precision, so it is kept as the last step and is
-off by default.
+The output is a BGR PNG per sprite, with depth stored as 16 bits split across
+R (high byte) and G (low byte): `v16 = R*256 + G`. `v16` is a centred linear
+depth in `16384..49152`; the sprite mean sits at 32768 and the slope is
+`depth_scale / depth_compression` levels per metre. B is `0` unless
+`post_process_depth` is enabled, in which case it carries the blurred breast
+mask. Transparent pixels beyond the edge band are zeroed.
 
 ## Notes
 
