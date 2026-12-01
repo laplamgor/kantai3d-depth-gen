@@ -41,28 +41,32 @@ def _get_average_intensity(image, mask):
     return float(np.mean(image[mask_bool]))
 
 
-def _second_brightest_neighbor_filter(image, kernel_size=3):
-    """Return, per pixel, the second-highest value in a ``kernel_size`` window.
+def _opaque_neighbor_mean_filter(value, alpha, kernel_size=5):
+    """Smooth the silhouette band and blank the empty background.
 
-    A max filter (``cv2.dilate``) pushes the nearest depth into the transparent
-    fringe, but it also promotes single-pixel noise.  Taking the 2nd highest
-    keeps the edge expansion while ignoring the brightest outlier.  Borders
-    replicate, so the sprite edge behaves as before.
+    Target pixels are those with at least one ``alpha < 255`` pixel in their
+    ``kernel_size`` (5x5) window, i.e. the fringe and both sides of it.  Each
+    target takes the mean depth of *all* ``alpha == 255`` pixels in the same
+    window; if there is none, the current depth is kept.  Pixels whose whole
+    window is ``alpha == 0`` are set to zero, in both depth bytes.
     """
-    if image.ndim == 3:
-        return np.stack(
-            [_second_brightest_neighbor_filter(image[..., c], kernel_size)
-             for c in range(image.shape[2])], axis=-1)
-    k = kernel_size // 2
-    pad = cv2.copyMakeBorder(image, k, k, k, k, cv2.BORDER_REPLICATE)
-    h, w = image.shape[:2]
-    stack = np.empty((kernel_size * kernel_size, h, w), dtype=image.dtype)
-    i = 0
-    for dy in range(kernel_size):
-        for dx in range(kernel_size):
-            stack[i] = pad[dy:dy + h, dx:dx + w]
-            i += 1
-    return np.partition(stack, -2, axis=0)[-2]
+    v = value.astype(np.float32, copy=False)
+    w = (alpha == 255).astype(np.float32)
+    kw = (kernel_size, kernel_size)
+    num = cv2.boxFilter(v * w, -1, kw, normalize=False,
+                        borderType=cv2.BORDER_CONSTANT)
+    cnt = cv2.boxFilter(w, -1, kw, normalize=False,
+                        borderType=cv2.BORDER_CONSTANT)
+    band = cv2.dilate((alpha < 255).astype(np.uint8),
+                      np.ones(kw, np.uint8)) > 0
+    out = v.copy()
+    target = band & (cnt > 0)
+    out[target] = num[target] / cnt[target]
+
+    empty = cv2.dilate((alpha > 0).astype(np.uint8),
+                       np.ones(kw, np.uint8)) == 0
+    out[empty] = 0.0
+    return out
 
 
 def _fast_box_blur_integral(image, kernel_size=41):
@@ -294,19 +298,13 @@ def run(input_dir, output_dir, checkpoint_dir=None, only_files=None,
                     depth_norm = np.zeros_like(depth, dtype=np.uint8)
 
             if post_process and linear_mode:
-                # Filter the continuous value before quantisation, so the low
-                # byte stays consistent with the high byte at the fringe.
-                value = np.where(
-                    alpha < 255,
-                    _second_brightest_neighbor_filter(value),
-                    value,
-                )
+                # pixels with any alpha < 1.0 in their 5x5 window take the
+                # mean depth of all opaque pixels in that window.
+                value = _opaque_neighbor_mean_filter(value, alpha)
             elif post_process:
-                depth_norm = np.where(
-                    alpha < 255,
-                    _second_brightest_neighbor_filter(depth_norm),
-                    depth_norm,
-                )
+                depth_norm = np.clip(
+                    np.rint(_opaque_neighbor_mean_filter(depth_norm, alpha)),
+                    0, 255).astype(np.uint8)
 
             if post_process and breast_size != -1:
                 b_channel = (breast_mask / 255.0) * (10 + breast_size * 25)
