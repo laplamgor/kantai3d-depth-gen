@@ -226,16 +226,19 @@ breaks when their token handling changes.
 
 ### Depth
 
-Before inference, the source RGBA is alpha-composited over **white**; DP2
-receives RGB only (alpha is not an input). The source alpha is still used for
-every mask in the stage.
+Before inference, the sprite is alpha-composited over a synthetic studio
+backdrop: a black rectangle covering the central 12.5 % of the canvas, with a
+radial gradient out to 50 % grey at the image edges. DP2 receives RGB only
+(alpha is not an input); the source alpha is still used for every mask.
 
 The output is a BGR PNG per sprite, with depth stored as 16 bits split across
-R (high byte) and G (low byte): `v16 = R*256 + G`. `v16` is a centred linear
-depth in `16384..49152`; the sprite mean sits at 32768 and the slope is
-`depth_scale / depth_compression` levels per metre. B is `0` unless
-`post_process_depth` is enabled, in which case it carries the blurred breast
-mask. Transparent pixels beyond the edge band are zeroed.
+R (high byte) and G (low byte): `v16 = R*256 + G`. `v16` starts as a centred
+linear depth (median at 32768, slope `depth_scale / depth_compression` levels
+per metre) and is then tone-mapped: identity in the middle **37.5–62.5 %**
+(24576–40960), smooth shoulders in **12.5–37.5 %** and **62.5–87.5 %**, and the
+outer 12.5 % margins unused. Only the exact `0` background sentinel is outside
+that, so the far background stays zero. B is `0` unless `post_process_depth` is
+enabled, in which case it carries the blurred breast mask.
 
 ## Notes
 

@@ -10,6 +10,10 @@ import os
 import time
 from concurrent.futures import ThreadPoolExecutor
 
+# Reduce CUDA allocator fragmentation before torch initialises.  The 12 GB card
+# otherwise grows its reserved pool towards the limit and starts paging.
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "max_split_size_mb:128")
+
 import cv2
 import numpy as np
 import torch
@@ -33,6 +37,42 @@ def _sync(device):
         torch.cuda.synchronize()
     elif device.type == "mps":
         torch.mps.synchronize()
+
+
+def _soft_clip(value, limit=65535.0):
+    """Tone curve: unused margins, exponential shoulders, linear middle.
+
+    Output zones of the full 16-bit range:
+      0–12.5 %   unused (except the exact 0 background sentinel)
+      12.5–37.5 % exponential lower shoulder
+      37.5–62.5 % linear (identity)
+      62.5–87.5 % exponential upper shoulder
+      87.5–100 %  unused
+
+    The shoulders are C1 at both ends, so they join the linear middle without
+    a cliff and flatten to zero slope at the unused margins.
+    """
+    v = value.astype(np.float32, copy=True)
+    lo = limit * 0.125
+    lin0 = limit * 0.375
+    lin1 = limit * 0.625
+    hi = limit * 0.875
+    bg = v == 0.0
+
+    m = (v >= lo) & (v < lin0)
+    if np.any(m):
+        t = (v[m] - lo) / (lin0 - lo)
+        v[m] = lo + (lin0 - lo) * (t * t * (2.0 - t))
+
+    m = (v > lin1) & (v <= hi)
+    if np.any(m):
+        u = (v[m] - lin1) / (hi - lin1)
+        v[m] = lin1 + (hi - lin1) * (u + u * u - u * u * u)
+
+    v[v < lo] = lo
+    v[v > hi] = hi
+    v[bg] = 0.0
+    return v
 
 
 def _foreground_edge_filter(value, alpha, kernel_size=3, median_size=3,
@@ -166,13 +206,72 @@ def _detect_breast_size(model, img):
     return max(detections, key=lambda x: x["confidence"])["class"]
 
 
-def _load_rgb_on_white(path, bg=255):
-    """RGB for DP2 with alpha composited over a solid background.
+def _compress_low_density_gaps(depth, valid, max_width=0.25, max_frac=0.02,
+                               max_iters=20):
+    """Squeeze wide, low-density depth valleys.
 
-    ``depth_pro_2.load_rgb`` drops alpha via ``convert("RGB")``, which exposes
-    the palette's raw colour under transparent pixels (often a chroma green).
-    Rasterising over white gives a neutral backdrop instead.  The original
-    alpha still drives every mask in this stage, and the uncomposited BGR is
+    Repeat: find the widest interval longer than ``max_width`` that contains
+    fewer than ``max_frac`` of the visible pixels, compress it linearly to
+    ``max_width``, and shift everything above it down by the removed length.
+    Order and continuity are preserved; dense clusters are untouched.
+    """
+    d = depth.astype(np.float32).copy()
+    vals = d[valid]
+    vals = vals[np.isfinite(vals)]
+    if vals.size < 100:
+        return d
+
+    for _ in range(max_iters):
+        v = np.sort(vals)
+        n = v.size
+        k = int(np.floor(max_frac * n)) - 1
+        if k < 1:
+            break
+        widths = v[k:] - v[:-k]
+        i = int(np.argmax(widths))
+        if widths[i] <= max_width:
+            break
+        a = float(v[i])
+        b = float(v[i + k])
+        lo = int(np.searchsorted(v, a, "left"))
+        hi = int(np.searchsorted(v, b, "right"))
+        while hi - lo >= max_frac * n and k > 1:
+            k -= 1
+            b = float(v[i + k])
+            hi = int(np.searchsorted(v, b, "right"))
+        if hi - lo >= max_frac * n or b - a <= max_width:
+            break
+        ratio = max_width / (b - a)
+        inside = (d >= a) & (d <= b)
+        d[inside] = a + (d[inside] - a) * ratio
+        d[d > b] -= (b - a) - max_width
+        vals = d[valid]
+        vals = vals[np.isfinite(vals)]
+    return d
+
+
+def _make_backdrop(h, w):
+    """Synthetic studio backdrop for the DP2 input.
+
+    A black rectangle covering the central 12.5 % of width/height, with a
+    radial gradient from that rectangle out to 10 % grey at the image edges.
+    It gives DP2 a plausible, depth-continuous background instead of a flat
+    cutout.
+    """
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    cx, cy = (w - 1) / 2.0, (h - 1) / 2.0
+    hw, hh = w * 0.0625, h * 0.0625
+    dx = np.maximum(np.abs(xx - cx) - hw, 0) / max(cx - hw, 1)
+    dy = np.maximum(np.abs(yy - cy) - hh, 0) / max(cy - hh, 1)
+    t = np.clip(np.sqrt(dx * dx + dy * dy), 0, 1)
+    g = (25.0 * t).astype(np.uint8)
+    return np.dstack([g, g, g])
+
+
+def _load_rgb_for_depth(path):
+    """RGB for DP2: sprite alpha-composited over the synthetic backdrop.
+
+    The original alpha still drives every mask, and the uncomposited BGR is
     returned for the breast models so their input does not change.
     """
     from PIL import ExifTags, Image, ImageOps
@@ -186,7 +285,9 @@ def _load_rgb_on_white(path, bg=255):
     rgba = np.array(img.convert("RGBA"))
     alpha = rgba[..., 3]
     a = alpha[..., None].astype(np.float32) / 255.0
-    rgb = (rgba[..., :3] * a + float(bg) * (1.0 - a)).astype(np.uint8)
+    bg = _make_backdrop(rgba.shape[0], rgba.shape[1])
+    rgb = (rgba[..., :3].astype(np.float32) * a
+           + bg.astype(np.float32) * (1.0 - a)).astype(np.uint8)
     raw_bgr = np.ascontiguousarray(rgba[..., :3][:, :, ::-1])
 
     f_px = None
@@ -266,11 +367,21 @@ def run(input_dir, output_dir, checkpoint_dir=None, only_files=None,
             todo.append(f)
 
     def infer_one(image_file, idx):
-        if device.type == "cuda" and device.index is not None:
-            torch.cuda.set_device(device)
+        if device.type == "cuda":
+            if device.index is not None:
+                torch.cuda.set_device(device)
+            # Start each image from the model baseline instead of the peak of
+            # the previous ones.  Clearing at the end of an image is too late:
+            # the next inference has already re-reserved the pool.
+            torch.cuda.empty_cache()
+            if idx % 20 == 0:
+                alloc = torch.cuda.memory_allocated() / 2**30
+                resv = torch.cuda.memory_reserved() / 2**30
+                print(f"  cuda mem @{idx}: allocated {alloc:.2f} GB, "
+                      f"reserved {resv:.2f} GB")
         try:
             t0 = time.perf_counter()
-            rgb, alpha, f_px, raw_bgr = _load_rgb_on_white(
+            rgb, alpha, f_px, raw_bgr = _load_rgb_for_depth(
                 os.path.join(input_dir, image_file))
             t_read = time.perf_counter() - t0
 
@@ -293,6 +404,7 @@ def run(input_dir, output_dir, checkpoint_dir=None, only_files=None,
                 if f_est and np.isfinite(float(f_est)):
                     f_ref = fov_k * float(rgb.shape[1])
                     depth = depth * (f_ref / float(f_est))
+            del prediction
             # DP2 can return inf/NaN for sky or degenerate regions.  Replace
             # them with the median of the finite visible pixels so the
             # percentile/centre/encode chain stays finite.
@@ -309,8 +421,6 @@ def run(input_dir, output_dir, checkpoint_dir=None, only_files=None,
             _sync(device)
             t_depth = time.perf_counter() - t0
 
-            if device.type == "cuda" and idx and idx % 100 == 0:
-                torch.cuda.empty_cache()
             return {"file": image_file, "depth": depth, "alpha": alpha,
                     "breast_size": breast_size, "breast_mask": breast_mask,
                     "t_read": t_read, "t_depth": t_depth,
@@ -351,26 +461,32 @@ def run(input_dir, output_dir, checkpoint_dir=None, only_files=None,
                                   f"{h_est:.2f} m -> {h_cap:.2f} m")
 
             height, width = depth.shape
+            # Squeeze wide low-density valleys before centring, so a far
+            # backpack cluster cannot leave a 2 m hole in the depth histogram.
+            depth = _compress_low_density_gaps(depth, alpha > 0)
             valid = alpha > 0
             vals = depth[valid] if np.any(valid) else depth.ravel()
             lo, hi = (float(x) for x in np.percentile(vals, [0.5, 99.5]))
             clipped = np.clip(depth, lo, hi)
             core = clipped[valid] if np.any(valid) else clipped.ravel()
-            center = float(core.mean())
+            # Median, not mean: extreme/noisy pixels (or filled infinities)
+            # must not drag the subject away from 128.
+            center = float(np.median(core))
             dev = clipped - center
-            max_dev = float(np.max(np.abs(dev[valid]))) if np.any(valid) else 0.0
-            target_slope = depth_scale / max(depth_compression, 1e-6)
-            slope = target_slope
-            if max_dev * slope > 64.0 and max_dev > 0.0:
-                slope = 64.0 / max_dev
-                print(f"  ! {image_file}: centred span +/-{max_dev:.2f} m x "
-                      f"{target_slope:g} exceeds 64; compressed to 64..192")
-            # 16-bit units: 32768 is the 8-bit 128 level, same 64..192 window.
-            value = np.clip(32768.0 - dev * slope * 256.0, 16384.0, 49152.0)
+            slope = depth_scale / max(depth_compression, 1e-6)
+            # 16-bit units: 32768 is the 8-bit 128 level.
+            value = 32768.0 - dev * slope * 256.0
 
             if post_process:
                 value = _foreground_edge_filter(value, alpha,
                                                 falloff=16.0 * 256.0)
+
+            over = int(np.count_nonzero(
+                (value > 0.0) & ((value < 24576.0) | (value > 40960.0))))
+            if over:
+                print(f"  ! {image_file}: {over} px in the tone shoulders "
+                      f"(outside the linear 37.5..62.5% zone)")
+            value = _soft_clip(value)
 
             if post_process and breast_size != -1:
                 b_channel = (breast_mask / 255.0) * (10 + breast_size * 25)
