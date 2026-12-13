@@ -89,7 +89,8 @@ def load_config(path=CONFIG_PATH):
         return {"output_dir": DEFAULT_OUTPUT_DIR, "post_process_depth": False,
                 "save_metric_depth": False,
                 "depth_scale": 40.0, "depth_compression": 1.0, "fov_k": 1.8,
-                "height_min": 0.5, "height_max": 2.5}
+                "height_min": 0.5, "height_max": 2.5,
+                "supersample_scale": 1.5, "supersample_max_dim": 1600}
     try:
         with open(path, encoding="utf-8") as fh:
             cfg = json.load(fh)
@@ -105,6 +106,8 @@ def load_config(path=CONFIG_PATH):
     cfg.setdefault("fov_k", 1.8)
     cfg.setdefault("height_min", 0.5)
     cfg.setdefault("height_max", 2.5)
+    cfg.setdefault("supersample_scale", 1.5)
+    cfg.setdefault("supersample_max_dim", 1600)
     return cfg
 
 
@@ -224,7 +227,8 @@ def ensure_weights(checkpoint_dir=CHECKPOINT_DIR):
 def run_depth_stage(input_dir, output_dir, only_files=None, checkpoint_dir=None,
                     post_process=False, save_metric_depth=False,
                     depth_scale=40.0, depth_compression=1.0, fov_k=1.8,
-                    height_min=0.5, height_max=2.5):
+                    height_min=0.5, height_max=2.5,
+                    supersample_scale=1.5, supersample_max_dim=1600):
     """Run the Depth Pro 2 stage (see depth_stage.py).
 
     ``post_process`` applies the silhouette fill and breast mask.  Depth is
@@ -245,6 +249,8 @@ def run_depth_stage(input_dir, output_dir, only_files=None, checkpoint_dir=None,
         fov_k=fov_k,
         height_min=height_min,
         height_max=height_max,
+        supersample_scale=supersample_scale,
+        supersample_max_dim=supersample_max_dim,
     )
 
 
@@ -287,6 +293,8 @@ def main():
     fov_k = float(config.get("fov_k", 1.8))
     height_min = float(config.get("height_min", 0.5))
     height_max = float(config.get("height_max", 2.5))
+    supersample_scale = float(config.get("supersample_scale", 1.5))
+    supersample_max_dim = int(config.get("supersample_max_dim", 1600))
 
     # Bail out *before* touching the model weights (or importing torch), so a
     # no-op run stays fast and never needs the breast-model download.
@@ -303,7 +311,9 @@ def main():
                     depth_compression=depth_compression,
                     fov_k=fov_k,
                     height_min=height_min,
-                    height_max=height_max)
+                    height_max=height_max,
+                    supersample_scale=supersample_scale,
+                    supersample_max_dim=supersample_max_dim)
     print("done")
 
 

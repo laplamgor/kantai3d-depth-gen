@@ -75,86 +75,176 @@ def _soft_clip(value, limit=65535.0):
     return v
 
 
-def _foreground_edge_filter(value, alpha, kernel_size=3, median_size=3,
-                            bleed=3, inner=2, falloff=0.0):
-    """Denoise, then take the second-highest depth in a 3x3 window.
+def _foreground_edge_filter(value, alpha, erode=3.0, bleed=1,
+                            thin_smooth_iters=80, smooth_iters=4,
+                            median_size=3):
+    """Strip the 2 px backdrop-contaminated rim and smooth thin appendages.
 
-    A 3x3 median over opaque pixels (skipped where the window is sparse, so
-    1 px strands survive) removes isolated noise.  For every band pixel the
-    second-highest ``alpha > 0`` value in a 3x3 window is copied over (the
-    single value when only one candidate exists).  No connected-component or
-    continuous-slope logic.  ``falloff`` fades only over the last two rings of
-    the outside band; transparent pixels beyond the band are zeroed.
+    Depth Pro 2's backdrop contamination sits in the outermost ~2 px of opaque
+    pixels (``d_opaque <= 2.5``), while thin rods/strands narrower than ~5 px
+    (gun barrels, antennas, hair tips) also suffer ~8-16 px ViT patch-grid
+    ripple.
+
+    Steps (all in float32, restricted to the sprite ROI):
+      1. Erode solid opaque pixels (``alpha >= 250``) inward by ``erode`` px
+         (default ``3.0``, which removes the 2-3 px contaminated rim on thick
+         bodies while keeping 4-5 px thin rods out of ``thick_core``), and
+         denoise the 1-2 px boundary ring of ``thick_core`` with a masked
+         median strictly over ``thick_core``.
+      2. Separate the thin 2 px thick-body rim (initialized from nearest
+         ``thick_core``) from true thin appendages (``d_to_core > erode + 1``
+         or detached islands), keeping raw DP2 depth on thin appendages only
+         where it does not dip below ``nearest_thick_core - 2 * 256``.
+      3. Run ``thin_smooth_iters`` passes of masked 3x3 box diffusion **only**
+         on thin appendages (leaving ``thick_core`` and thick-body rims sharp
+         and unblurred, and never crossing a 1 px transparent gap).
+      4. Extrapolate the cleaned ``opaque`` depth across the AA fringe (and any
+         optional ``bleed`` px outside band) via
+         ``cv2.distanceTransformWithLabels``, apply ``smooth_iters`` light
+         masked 3x3 Gaussian passes to the 2 px rim + AA fringe, and zero
+         everything beyond ``sprite | bleed``.
     """
     v = value.astype(np.float32, copy=False)
-    opaque = alpha == 255
     sprite = alpha > 0
     h, w = alpha.shape
-    out = v.copy()
+    out = np.zeros((h, w), dtype=np.float32)
     if not np.any(sprite):
-        out[alpha == 0] = 0.0
         return out
 
-    # Distance maps only need the sprite plus the band, not the whole canvas.
     ys_s, xs_s = np.nonzero(sprite)
-    margin = max(bleed, inner) + kernel_size + 2
+    margin = max(int(np.ceil(erode)), int(bleed)) + int(smooth_iters) + 4
     y0 = max(0, int(ys_s.min()) - margin)
     y1 = min(h, int(ys_s.max()) + margin + 1)
     x0 = max(0, int(xs_s.min()) - margin)
     x1 = min(w, int(xs_s.max()) + margin + 1)
-    spr = sprite[y0:y1, x0:x1]
-    d_out = np.full((h, w), float(bleed) + 1.0, dtype=np.float32)
-    d_bg = np.zeros((h, w), dtype=np.float32)
-    d_out[y0:y1, x0:x1] = cv2.distanceTransform(
-        (~spr).astype(np.uint8), cv2.DIST_L2, 5)
-    d_bg[y0:y1, x0:x1] = cv2.distanceTransform(
-        spr.astype(np.uint8), cv2.DIST_L2, 5)
 
-    # The median is only ever read near the edge, so skip the deep interior.
-    near = opaque & (d_bg <= inner + kernel_size + 1)
-    solid = v.copy()
-    ys, xs = np.nonzero(near)
-    if len(ys) and median_size >= 3:
-        k = median_size // 2
-        offs = [(dy, dx) for dy in range(-k, k + 1) for dx in range(-k, k + 1)]
-        vals = np.empty((len(offs), len(ys)), dtype=np.float32)
-        cnt = np.zeros(len(ys), dtype=np.int16)
-        for i, (dy, dx) in enumerate(offs):
-            yy = np.clip(ys + dy, 0, h - 1)
-            xx = np.clip(xs + dx, 0, w - 1)
-            m = alpha[yy, xx] == 255
-            vals[i] = np.where(m, v[yy, xx], np.nan)
-            cnt += m
-        med = np.nanmedian(vals, axis=0)
-        dense = cnt >= (len(offs) + 1) // 2
-        solid[ys[dense], xs[dense]] = med[dense]
+    v_roi = v[y0:y1, x0:x1]
+    a_roi = alpha[y0:y1, x0:x1]
+    spr = a_roi > 0
+    rh, rw = a_roi.shape
 
-    target = ((~sprite) & (d_out <= bleed)) | (sprite & (d_bg <= inner))
-    ty, tx = np.nonzero(target)
-    if len(ty) == 0:
-        out[~sprite & (d_out > bleed)] = 0.0
-        return out
+    opaque = a_roi >= 250
+    if not np.any(opaque):
+        thr = max(1, int(a_roi.max() * 0.8))
+        opaque = a_roi >= thr
 
-    masked = np.where(sprite, solid, np.float32(-1e9))
-    k = kernel_size // 2
-    offs = [(dy, dx) for dy in range(-k, k + 1) for dx in range(-k, k + 1)]
-    vals = np.empty((len(offs), len(ty)), dtype=np.float32)
-    for i, (dy, dx) in enumerate(offs):
-        yy = ty + dy
-        xx = tx + dx
-        ok = (yy >= 0) & (yy < h) & (xx >= 0) & (xx < w)
-        vals[i] = np.where(
-            ok, masked[np.clip(yy, 0, h - 1), np.clip(xx, 0, w - 1)],
-            np.float32(-1e9))
-    mx = vals.max(axis=0)
-    cnt = (vals > -1e8).sum(axis=0)
-    second = np.partition(vals, -2, axis=0)[-2]
-    fg = np.where(cnt >= 2, second, np.where(cnt == 1, mx, np.float32(-1e9)))
-    has = fg > -1e8
+    d_opaque = cv2.distanceTransform(opaque.astype(np.uint8), cv2.DIST_L2, 5)
+    thick_core = d_opaque > float(erode)
 
-    t = np.clip((d_out[ty, tx] - (float(bleed) - 2.0)) / 2.0, 0.0, 1.0)
-    out[ty[has], tx[has]] = fg[has] - t[has] * float(falloff)
-    out[~sprite & (d_out > bleed)] = 0.0
+    # 1. Denoise only the 1-2 px boundary ring of `thick_core`.
+    solid = v_roi.copy()
+    if median_size >= 3 and np.any(thick_core):
+        d_core_in = cv2.distanceTransform(
+            thick_core.astype(np.uint8), cv2.DIST_L2, 5)
+        near = thick_core & (d_core_in <= 2.0)
+        ys, xs = np.nonzero(near)
+        if len(ys):
+            k = median_size // 2
+            offs = [(dy, dx)
+                    for dy in range(-k, k + 1)
+                    for dx in range(-k, k + 1)]
+            vals = np.empty((len(offs), len(ys)), dtype=np.float32)
+            cnt = np.zeros(len(ys), dtype=np.int16)
+            for i, (dy, dx) in enumerate(offs):
+                yy = np.clip(ys + dy, 0, rh - 1)
+                xx = np.clip(xs + dx, 0, rw - 1)
+                m = thick_core[yy, xx]
+                vals[i] = np.where(m, v_roi[yy, xx], np.nan)
+                cnt += m
+            med = np.nanmedian(vals, axis=0)
+            dense = cnt >= (len(offs) + 1) // 2
+            solid[ys[dense], xs[dense]] = med[dense]
+
+    # 2. Separate the 2 px thick-body rim from true thin appendages.
+    if np.any(thick_core):
+        d_to_core, core_lbl = cv2.distanceTransformWithLabels(
+            (~thick_core).astype(np.uint8), cv2.DIST_L2, 5,
+            labelType=cv2.DIST_LABEL_PIXEL)
+        tc_labels = core_lbl[thick_core]
+        tc_lut = np.zeros(int(tc_labels.max()) + 1, dtype=np.float32)
+        tc_lut[tc_labels] = solid[thick_core]
+        nearest_tc = tc_lut[core_lbl]
+
+        num_cc, cc_map = cv2.connectedComponents(opaque.astype(np.uint8))
+        cc_has_core = np.zeros(num_cc, dtype=bool)
+        cc_has_core[cc_map[thick_core]] = True
+        detached = opaque & (~cc_has_core[cc_map])
+
+        thin_zone = opaque & ((d_to_core > float(erode) + 1.0) | detached)
+        not_backdrop = v_roi >= (nearest_tc - 2.0 * 256.0)
+        use_raw_thin = detached | (thin_zone & not_backdrop)
+
+        cur_op = np.where(
+            thick_core, solid,
+            np.where(use_raw_thin, v_roi,
+                     np.where(opaque, nearest_tc, np.float32(0.0))))
+        relax_thin = thin_zone
+    else:
+        cur_op = np.where(opaque, v_roi, np.float32(0.0))
+        relax_thin = opaque
+
+    # 3. Geodesic 3x3 box diffusion strictly on `relax_thin` (typically <1% of
+    #    pixels): removes ViT patch-grid ripple on thin rods without touching
+    #    `thick_core` or thick-body rims, and never jumps transparent gaps.
+    if thin_smooth_iters > 0 and np.any(relax_thin):
+        ry, rx = np.nonzero(relax_thin)
+        nbr_y, nbr_x, nbr_m = [], [], []
+        w_cnt = np.zeros(len(ry), dtype=np.float32)
+        for dy in (-1, 0, 1):
+            for dx in (-1, 0, 1):
+                yy = ry + dy
+                xx = rx + dx
+                ok = (yy >= 0) & (yy < rh) & (xx >= 0) & (xx < rw)
+                yyc = np.clip(yy, 0, rh - 1)
+                xxc = np.clip(xx, 0, rw - 1)
+                m = ok & opaque[yyc, xxc]
+                nbr_y.append(yyc)
+                nbr_x.append(xxc)
+                nbr_m.append(m)
+                w_cnt += m
+        inv_cnt = np.zeros_like(w_cnt)
+        np.divide(1.0, w_cnt, out=inv_cnt, where=w_cnt > 0.0)
+        for _ in range(thin_smooth_iters):
+            acc = np.zeros(len(ry), dtype=np.float32)
+            for yyc, xxc, m in zip(nbr_y, nbr_x, nbr_m):
+                acc += np.where(m, cur_op[yyc, xxc], np.float32(0.0))
+            cur_op[ry, rx] = acc * inv_cnt
+
+    # 4. Extrapolate cleaned `opaque` depth across AA fringe (+ optional bleed)
+    #    and lightly smooth only the 2 px rim + AA fringe.
+    _, op_lbl = cv2.distanceTransformWithLabels(
+        (~opaque).astype(np.uint8), cv2.DIST_L2, 5,
+        labelType=cv2.DIST_LABEL_PIXEL)
+    op_labels = op_lbl[opaque]
+    op_lut = np.zeros(int(op_labels.max()) + 1, dtype=np.float32)
+    op_lut[op_labels] = cur_op[opaque]
+    filled = op_lut[op_lbl]
+
+    if bleed > 0:
+        d_out = cv2.distanceTransform((~spr).astype(np.uint8), cv2.DIST_L2, 5)
+        band = spr | (d_out <= float(bleed))
+    else:
+        band = spr
+
+    outer_fill = (band & (~thick_core) & (~relax_thin)
+                  if np.any(thick_core) else (band & (~opaque)))
+    cur = np.where(opaque, cur_op, np.where(band, filled, np.float32(0.0)))
+
+    if smooth_iters > 0 and np.any(outer_fill):
+        oy, ox = np.nonzero(outer_fill)
+        w_band = band.astype(np.float32)
+        w_sum = cv2.GaussianBlur(
+            w_band, (3, 3), 0, borderType=cv2.BORDER_CONSTANT)
+        inv_w = np.zeros_like(w_sum)
+        np.divide(1.0, w_sum, out=inv_w, where=w_sum > 1e-6)
+        inv_w_o = inv_w[oy, ox]
+        num_buf = np.empty_like(cur)
+        for _ in range(smooth_iters):
+            cv2.GaussianBlur(
+                cur, (3, 3), 0, dst=num_buf, borderType=cv2.BORDER_CONSTANT)
+            cur[oy, ox] = num_buf[oy, ox] * inv_w_o
+
+    out[y0:y1, x0:x1] = np.where(band, cur, np.float32(0.0))
     return out
 
 
@@ -299,7 +389,8 @@ def _load_rgb_for_depth(path):
 def run(input_dir, output_dir, checkpoint_dir=None, only_files=None,
         post_process=False, save_metric_depth=False,
         depth_scale=40.0, depth_compression=1.0, fov_k=1.8,
-        height_min=0.5, height_max=2.5):
+        height_min=0.5, height_max=2.5,
+        supersample_scale=1.5, supersample_max_dim=1600):
     """Generate depth maps for every *.png in input_dir into output_dir.
 
     ``checkpoint_dir``: folder holding the YOLO .pt weights.
@@ -316,6 +407,12 @@ def run(input_dir, output_dir, checkpoint_dir=None, only_files=None,
     character in metres (default 0.5..2.5).  The implied height is derived
     from the canonical focal length and the sprite's pixel height; if it falls
     outside the band the whole depth map is rescaled to the nearest bound.
+    ``supersample_scale`` / ``supersample_max_dim``: upscale smaller inputs
+    before DP2 inference (bicubic) up to ``supersample_scale`` (default 1.5),
+    capped so the longest side does not exceed ``supersample_max_dim``
+    (default 1600, keeping peak VRAM well under 12 GB), then downsample the raw
+    depth map back to native resolution with ``INTER_AREA``.  Set
+    ``supersample_scale=1.0`` to disable.
     ``save_metric_depth``: also write ``<stem>_depth_cm.png`` (uint16, depth
     in centimetres) and ``<stem>_depth_m.npy`` (float32, metres) next to the
     output.  Exact metric values cannot fit in the 8-bit colour PNG.
@@ -397,14 +494,43 @@ def run(input_dir, output_dir, checkpoint_dir=None, only_files=None,
             t_breast = time.perf_counter() - t0
 
             t0 = time.perf_counter()
-            prediction = model.infer(transform(rgb), f_px=f_px)
+            orig_h, orig_w = rgb.shape[:2]
+            ss = 1.0
+            if (supersample_scale > 1.0
+                    and max(orig_h, orig_w) < supersample_max_dim):
+                ss = min(float(supersample_scale),
+                         float(supersample_max_dim) / float(max(orig_h, orig_w)))
+            if ss > 1.01:
+                ss_w = int(round(orig_w * ss))
+                ss_h = int(round(orig_h * ss))
+                rgb_infer = cv2.resize(
+                    rgb, (ss_w, ss_h), interpolation=cv2.INTER_CUBIC)
+                f_px_infer = f_px * ss if f_px is not None else None
+            else:
+                rgb_infer = rgb
+                f_px_infer = f_px
+
+            prediction = model.infer(transform(rgb_infer), f_px=f_px_infer)
             depth = prediction["depth"].float().cpu().numpy()
             if fov_k > 0:
                 f_est = prediction.get("focallength_px")
                 if f_est and np.isfinite(float(f_est)):
-                    f_ref = fov_k * float(rgb.shape[1])
+                    f_ref = fov_k * float(rgb_infer.shape[1])
                     depth = depth * (f_ref / float(f_est))
             del prediction
+
+            # Sanitize any non-finite pixels before downsampling so a single
+            # inf/NaN cannot bleed into neighboring pixels via INTER_AREA.
+            if ss > 1.01:
+                bad_ss = ~np.isfinite(depth)
+                if bad_ss.any():
+                    good_ss = np.isfinite(depth)
+                    fill_ss = float(np.median(depth[good_ss])) if good_ss.any() else 1.0
+                    depth = depth.copy()
+                    depth[bad_ss] = fill_ss
+                depth = cv2.resize(
+                    depth, (orig_w, orig_h), interpolation=cv2.INTER_AREA)
+
             # DP2 can return inf/NaN for sky or degenerate regions.  Replace
             # them with the median of the finite visible pixels so the
             # percentile/centre/encode chain stays finite.
@@ -478,8 +604,7 @@ def run(input_dir, output_dir, checkpoint_dir=None, only_files=None,
             value = 32768.0 - dev * slope * 256.0
 
             if post_process:
-                value = _foreground_edge_filter(value, alpha,
-                                                falloff=16.0 * 256.0)
+                value = _foreground_edge_filter(value, alpha)
 
             over = int(np.count_nonzero(
                 (value > 0.0) & ((value < 24576.0) | (value > 40960.0))))

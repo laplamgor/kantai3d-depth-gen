@@ -115,6 +115,13 @@ the same virtual camera. `0` keeps DP2's estimate and its per-image scale noise.
 character (default 0.5..2.5 m). The implied height is `median_z * pixel_height
 / f_ref`; outside the band the whole depth map is rescaled to the nearest bound.
 
+`supersample_scale` / `supersample_max_dim` upscale smaller inputs before DP2
+inference (`INTER_CUBIC`, default `1.5×`, capped so the longest side does not
+exceed `1600` px for 12 GB VRAM safety) and downsample the raw metric depth map
+back to native size with `INTER_AREA`. This suppresses ViT patch-grid ripple on
+thin rods/barrels at near-zero runtime cost. Set `supersample_scale` to `1.0`
+to disable.
+
 `save_metric_depth` also writes `<stem>_depth_cm.png` (uint16, centimetres)
 and `<stem>_depth_m.npy` (float32, metres) beside each output. Use this when
 you need exact distances; the 8-bit colour PNG cannot carry them.
