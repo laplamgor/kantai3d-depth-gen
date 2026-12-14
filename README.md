@@ -107,7 +107,7 @@ scale (default 40).
 flattens it fivefold). The same slope applies to every image, so one metre of
 depth is one fixed number of colour levels throughout the catalogue.
 
-`fov_k` is the canonical field of view, `f_px / width` (default 1.8). DP2's own
+`fov_k` is the canonical field of view, `f_px / height` (default 1.15; height, not width, so portrait and landscape canvases encode the same depth per metre, see ADR-0003). DP2's own
 focal estimate is rescaled to this, so every sprite is treated as if shot with
 the same virtual camera. `0` keeps DP2's estimate and its per-image scale noise.
 

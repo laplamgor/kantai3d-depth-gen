@@ -3,7 +3,7 @@
   "post_process_depth": false,
   "depth_scale": 40.0,
   "depth_compression": 1.0,
-  "fov_k": 1.8,
+  "fov_k": 1.15,
   "height_min": 0.5,
   "height_max": 2.5,
   "supersample_scale": 1.5,

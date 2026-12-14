@@ -388,7 +388,7 @@ def _load_rgb_for_depth(path):
 
 def run(input_dir, output_dir, checkpoint_dir=None, only_files=None,
         post_process=False, save_metric_depth=False,
-        depth_scale=40.0, depth_compression=1.0, fov_k=1.8,
+        depth_scale=40.0, depth_compression=1.0, fov_k=1.15,
         height_min=0.5, height_max=2.5,
         supersample_scale=1.5, supersample_max_dim=1600):
     """Generate depth maps for every *.png in input_dir into output_dir.
@@ -400,7 +400,7 @@ def run(input_dir, output_dir, checkpoint_dir=None, only_files=None,
     ``post_process``: apply the silhouette fill and breast mask.
     ``depth_scale``: levels per metre at 8-bit scale (default 40).
     ``depth_compression``: extra divisor on that slope (default 1).
-    ``fov_k``: canonical field of view as ``f_px / width`` (default 1.8).
+    ``fov_k``: canonical field of view as ``f_px / height`` (default 1.15, ADR-0003).
     DP2's own focal estimate is rescaled to this, so every sprite is encoded
     as if shot with the same virtual camera.  Set 0 to keep DP2's estimate.
     ``height_min`` / ``height_max``: plausible physical height of a full
@@ -515,7 +515,7 @@ def run(input_dir, output_dir, checkpoint_dir=None, only_files=None,
             if fov_k > 0:
                 f_est = prediction.get("focallength_px")
                 if f_est and np.isfinite(float(f_est)):
-                    f_ref = fov_k * float(rgb_infer.shape[1])
+                    f_ref = fov_k * float(rgb_infer.shape[0])
                     depth = depth * (f_ref / float(f_est))
             del prediction
 
@@ -576,7 +576,7 @@ def run(input_dir, output_dir, checkpoint_dir=None, only_files=None,
                 if np.any(vis):
                     rows = np.nonzero(vis.any(axis=1))[0]
                     bbox_h = float(rows[-1] - rows[0] + 1)
-                    f_ref = fov_k * float(depth.shape[1]) if fov_k > 0 else 0.0
+                    f_ref = fov_k * float(depth.shape[0]) if fov_k > 0 else 0.0
                     z_med = float(np.median(depth[vis]))
                     if bbox_h > 0 and f_ref > 0 and z_med > 0:
                         h_est = z_med * bbox_h / f_ref

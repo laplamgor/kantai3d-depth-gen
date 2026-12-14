@@ -88,7 +88,7 @@ def load_config(path=CONFIG_PATH):
         print(f"no config.json found; using output_dir={DEFAULT_OUTPUT_DIR}")
         return {"output_dir": DEFAULT_OUTPUT_DIR, "post_process_depth": False,
                 "save_metric_depth": False,
-                "depth_scale": 40.0, "depth_compression": 1.0, "fov_k": 1.8,
+                "depth_scale": 40.0, "depth_compression": 1.0, "fov_k": 1.15,
                 "height_min": 0.5, "height_max": 2.5,
                 "supersample_scale": 1.5, "supersample_max_dim": 1600}
     try:
@@ -103,7 +103,7 @@ def load_config(path=CONFIG_PATH):
     cfg.setdefault("save_metric_depth", False)
     cfg.setdefault("depth_scale", 40.0)
     cfg.setdefault("depth_compression", 1.0)
-    cfg.setdefault("fov_k", 1.8)
+    cfg.setdefault("fov_k", 1.15)
     cfg.setdefault("height_min", 0.5)
     cfg.setdefault("height_max", 2.5)
     cfg.setdefault("supersample_scale", 1.5)
@@ -226,7 +226,7 @@ def ensure_weights(checkpoint_dir=CHECKPOINT_DIR):
 
 def run_depth_stage(input_dir, output_dir, only_files=None, checkpoint_dir=None,
                     post_process=False, save_metric_depth=False,
-                    depth_scale=40.0, depth_compression=1.0, fov_k=1.8,
+                    depth_scale=40.0, depth_compression=1.0, fov_k=1.15,
                     height_min=0.5, height_max=2.5,
                     supersample_scale=1.5, supersample_max_dim=1600):
     """Run the Depth Pro 2 stage (see depth_stage.py).
@@ -290,7 +290,7 @@ def main():
     save_metric_depth = bool(config.get("save_metric_depth", False))
     depth_scale = float(config.get("depth_scale", 40.0))
     depth_compression = float(config.get("depth_compression", 1.0))
-    fov_k = float(config.get("fov_k", 1.8))
+    fov_k = float(config.get("fov_k", 1.15))
     height_min = float(config.get("height_min", 0.5))
     height_max = float(config.get("height_max", 2.5))
     supersample_scale = float(config.get("supersample_scale", 1.5))
