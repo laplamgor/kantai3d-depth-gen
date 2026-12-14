@@ -241,10 +241,10 @@ radial gradient out to 50 % grey at the image edges. DP2 receives RGB only
 The output is a BGR PNG per sprite, with depth stored as 16 bits split across
 R (high byte) and G (low byte): `v16 = R*256 + G`. `v16` starts as a centred
 linear depth (median at 32768, slope `depth_scale / depth_compression` levels
-per metre) and is then tone-mapped: identity in the middle **37.5–62.5 %**
-(24576–40960), smooth shoulders in **12.5–37.5 %** and **62.5–87.5 %**, and the
-outer 12.5 % margins unused. Only the exact `0` background sentinel is outside
-that, so the far background stays zero. B is `0` unless `post_process_depth` is
+per metre) and is then tone-mapped: identity in the middle **25–75 %**
+(16384–49152) and smooth shoulders in **0–25 %** and **75–100 %**; no range is
+left unused. The exact `0` is reserved as the background sentinel (real depth is
+floored at 1), so the far background stays zero. B is `0` unless `post_process_depth` is
 enabled, in which case it carries the blurred breast mask.
 
 ## Notes

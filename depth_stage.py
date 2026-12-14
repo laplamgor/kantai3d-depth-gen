@@ -40,23 +40,22 @@ def _sync(device):
 
 
 def _soft_clip(value, limit=65535.0):
-    """Tone curve: unused margins, exponential shoulders, linear middle.
+    """Tone curve: exponential shoulders around a linear middle.
 
-    Output zones of the full 16-bit range:
-      0–12.5 %   unused (except the exact 0 background sentinel)
-      12.5–37.5 % exponential lower shoulder
-      37.5–62.5 % linear (identity)
-      62.5–87.5 % exponential upper shoulder
-      87.5–100 %  unused
+    Output zones of the full 16-bit range (no unused margins):
+      0–25 %     exponential lower shoulder
+      25–75 %    linear (identity)
+      75–100 %   exponential upper shoulder
 
     The shoulders are C1 at both ends, so they join the linear middle without
-    a cliff and flatten to zero slope at the unused margins.
+    a cliff and flatten to zero slope at 0 and ``limit``.  The exact 0 value
+    is reserved as the background sentinel, so real depth is floored at 1.
     """
     v = value.astype(np.float32, copy=True)
-    lo = limit * 0.125
-    lin0 = limit * 0.375
-    lin1 = limit * 0.625
-    hi = limit * 0.875
+    lo = 0.0
+    lin0 = limit * 0.25
+    lin1 = limit * 0.75
+    hi = limit
     bg = v == 0.0
 
     m = (v >= lo) & (v < lin0)
@@ -69,7 +68,7 @@ def _soft_clip(value, limit=65535.0):
         u = (v[m] - lin1) / (hi - lin1)
         v[m] = lin1 + (hi - lin1) * (u + u * u - u * u * u)
 
-    v[v < lo] = lo
+    v[v < 1.0] = 1.0
     v[v > hi] = hi
     v[bg] = 0.0
     return v
@@ -607,10 +606,10 @@ def run(input_dir, output_dir, checkpoint_dir=None, only_files=None,
                 value = _foreground_edge_filter(value, alpha)
 
             over = int(np.count_nonzero(
-                (value > 0.0) & ((value < 24576.0) | (value > 40960.0))))
+                (value > 0.0) & ((value < 16383.75) | (value > 49151.25))))
             if over:
                 print(f"  ! {image_file}: {over} px in the tone shoulders "
-                      f"(outside the linear 37.5..62.5% zone)")
+                      f"(outside the linear 25..75% zone)")
             value = _soft_clip(value)
 
             if post_process and breast_size != -1:
